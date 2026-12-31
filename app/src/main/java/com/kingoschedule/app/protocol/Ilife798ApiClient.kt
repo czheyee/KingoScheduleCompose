@@ -26,11 +26,21 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-class IlifeApiException(message: String, val authExpired: Boolean = false) : Exception(message)
+class IlifeApiException(
+    message: String,
+    val authExpired: Boolean = false,
+    val raw: String? = null
+) : Exception(message)
 
 data class IlifeLoginResult(val token: String, val uid: String)
 
 data class IlifeUserProfile(val uid: String, val name: String, val phone: String)
+
+data class IlifeWalletSnapshot(
+    val balanceYuan: Double,
+    val userName: String,
+    val phone: String
+)
 
 data class IlifeDeviceRuntime(
     val deviceId: String,
@@ -49,7 +59,7 @@ data class IlifeDeviceRuntime(
 class Ilife798ApiClient {
 
     private val baseUrl = "https://i.ilife798.com/"
-    private val clientVersion = "3.1.11"
+    private val clientVersion = "3.1.10"
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val orderTimeFmt = DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault())
 
@@ -105,6 +115,14 @@ class Ilife798ApiClient {
         parseLoginResult(root)
     }
 
+    suspend fun loginWithOpenCode(openCode: String): IlifeLoginResult = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("openCode", openCode)
+        }
+        val root = postJson("api/v1/acc/login", body = body, token = null)
+        parseLoginResult(root)
+    }
+
     private fun parseLoginResult(root: JsonObject): IlifeLoginResult {
         val al = root.obj("data")?.obj("al") ?: throw IlifeApiException("登录响应缺少账号凭证")
         val token = al.str("token")
@@ -113,13 +131,10 @@ class Ilife798ApiClient {
         return IlifeLoginResult(token = token, uid = uid)
     }
 
-    suspend fun fetchUserProfile(token: String): IlifeUserProfile? = withContext(Dispatchers.IO) {
-        val data = getJson("api/v1/acc/view-info", token = token).obj("data") ?: return@withContext null
-        IlifeUserProfile(
-            uid = data.str("id"),
-            name = data.str("name"),
-            phone = data.str("pn")
-        )
+    suspend fun fetchUserProfile(token: String): IlifeUserProfile? {
+        val snapshot = fetchWalletSnapshot(token)
+        if (snapshot.userName.isBlank() && snapshot.phone.isBlank()) return null
+        return IlifeUserProfile(uid = "", name = snapshot.userName, phone = snapshot.phone)
     }
 
     suspend fun fetchDevices(token: String): List<IlifeDevice> = withContext(Dispatchers.IO) {
@@ -148,15 +163,52 @@ class Ilife798ApiClient {
                 online = online,
                 running = running,
                 address = addr?.str("detail").orEmpty(),
-                endpointName = ep?.str("name").orEmpty()
+                endpointName = ep?.str("name").orEmpty(),
+                bmac = o.obj("ext")?.str("bmac").orEmpty()
             )
         }
+    }
+
+    suspend fun fetchDevice(token: String, deviceId: String): IlifeDevice? = withContext(Dispatchers.IO) {
+        val data = getJson(
+            "api/v1/ui/app/dev/home/1",
+            query = mapOf("did" to deviceId),
+            token = token
+        ).obj("data")
+        val device = data?.obj("device") ?: return@withContext null
+        val id = device.str("id").takeIf { it.isNotBlank() } ?: return@withContext null
+        val ep = device.obj("ep")
+        val gene = device.obj("gene")
+        val addr = device.obj("addr")
+        val online = device.int("status", 0) == 1
+        val geneStatus = gene?.int("status", 99) ?: 99
+        val running = geneStatus != 99
+        val address = addr?.let { a ->
+            listOf(a.str("prov"), a.str("city"), a.str("dist"), a.str("detail"))
+                .joinToString("")
+                .ifBlank { a.str("detail") }
+        }.orEmpty()
+        IlifeDevice(
+            id = id,
+            name = device.str("name").ifBlank { ep?.str("name").orEmpty().ifBlank { "饮水机 $id" } },
+            deviceCode = "#${id.takeLast(8)}",
+            statusText = when {
+                !online -> "离线"
+                running -> "使用中"
+                else -> "空闲"
+            },
+            online = online,
+            running = running,
+            address = address,
+            endpointName = ep?.str("name").orEmpty(),
+            bmac = device.obj("ext")?.str("bmac").orEmpty()
+        )
     }
 
     suspend fun fetchDeviceRuntime(token: String, deviceId: String): IlifeDeviceRuntime = withContext(Dispatchers.IO) {
         val root = getJson(
             "api/v1/ui/app/dev/status",
-            query = mapOf("did" to deviceId, "more" to "true"),
+            query = mapOf("did" to deviceId),
             token = token
         )
         val device = root.obj("data")?.obj("device")
@@ -172,24 +224,23 @@ class Ilife798ApiClient {
         )
     }
 
-    suspend fun fetchBalanceYuan(token: String): Double = withContext(Dispatchers.IO) {
+    suspend fun fetchWalletSnapshot(token: String): IlifeWalletSnapshot = withContext(Dispatchers.IO) {
         val data = getJson("api/v1/acc/wallet/owner", query = mapOf("all" to "true"), token = token).obj("data")
-            ?: return@withContext 0.0
-        val aw = data.obj("aw")
-        if (aw != null) {
-            val t = if (aw.containsKey("total")) aw.dbl("total", 0.0) else aw.dbl("balance", 0.0)
-            if (t > 0.0) return@withContext t
+        val wallets = buildList {
+            data?.obj("aw")?.let { add(it) }
+            data?.arr("eps")?.forEach { el -> el.asObj()?.let { add(it) } }
         }
-        val eps = data.arr("eps")
-        if (eps != null && eps.isNotEmpty()) {
-            val sum = eps.sumOf { el ->
-                val o = el.asObj() ?: return@sumOf 0.0
-                if (o.containsKey("total")) o.dbl("total", 0.0) else o.dbl("balance", 0.0)
-            }
-            if (sum > 0.0) return@withContext sum
-        }
-        data.dbl("total", 0.0)
+        val active = wallets.firstOrNull { it.bool("isSelected") } ?: wallets.firstOrNull()
+        val owner = active?.obj("owner") ?: data?.obj("user")
+        val name = owner?.str("name").orEmpty()
+        val phone = owner?.str("phone").orEmpty().ifBlank { owner?.str("pn").orEmpty() }
+        val balance = active?.takeIf { it.containsKey("total") }?.dbl("total", 0.0)
+            ?: data?.dbl("total", 0.0)
+            ?: 0.0
+        IlifeWalletSnapshot(balanceYuan = balance, userName = name, phone = phone)
     }
+
+    suspend fun fetchBalanceYuan(token: String): Double = fetchWalletSnapshot(token).balanceYuan
 
     suspend fun fetchOrders(token: String, size: Int = 20): List<IlifeOrder> = withContext(Dispatchers.IO) {
         val root = getJson(
@@ -226,51 +277,52 @@ class Ilife798ApiClient {
         }
     }
 
-    suspend fun startDevice(token: String, deviceId: String) = withContext(Dispatchers.IO) {
-        getJson(
-            "api/v1/dev/start",
-            query = mapOf(
-                "did" to deviceId,
-                "upgrade" to "true",
-                "ptype" to "91",
-                "rcp" to "false"
-            ),
-            token = token
-        )
+    suspend fun startDevice(token: String, deviceId: String): String? = withContext(Dispatchers.IO) {
+        val (root, raw) = getJsonWithRaw("api/v1/dev/start", query = mapOf("did" to deviceId), token = token)
+        if (root.int("code", -1) == 5) {
+            throw IlifeApiException("尚未签约，请先开通免密支付", raw = raw)
+        }
+        (root["data"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
     }
 
     suspend fun stopDevice(token: String, deviceId: String) = withContext(Dispatchers.IO) {
         getJson("api/v1/dev/end", query = mapOf("did" to deviceId), token = token)
     }
 
-    suspend fun bindDevice(token: String, deviceId: String) = withContext(Dispatchers.IO) {
-        getJson("api/v1/dev/favo", query = mapOf("did" to deviceId, "remove" to "0"), token = token)
+    suspend fun logout(token: String) {
+        runCatching { withContext(Dispatchers.IO) { getJson("api/v1/acc/logout", token = token) } }
+    }
+
+    suspend fun reportFrame(token: String, mac: String, frameHex: String) {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                getJson("api/v1/dev/receive", query = mapOf("mac" to mac, "data" to frameHex), token = token)
+            }
+        }
     }
 
     /**
      * 从慧生活 798 机身二维码内容中解析真实设备 ID（did）。
      */
-    fun extractDeviceIdFromQr(qrContent: String): String {
-        val raw = qrContent.trim()
-        if (raw.isBlank()) return ""
-        Regex("[?&](?:did|devId|deviceId|id)=([A-Za-z0-9_-]+)", RegexOption.IGNORE_CASE)
-            .find(raw)?.groupValues?.getOrNull(1)?.let { return it }
-        Regex("(?:did|id)[\":=\\s]+([A-Za-z0-9_-]{6,})", RegexOption.IGNORE_CASE)
-            .find(raw)?.groupValues?.getOrNull(1)?.let { return it }
-        return raw.removePrefix("#").substringAfterLast("/").trim()
-    }
+    fun extractDeviceIdFromQr(qrContent: String): String = IlifeQr.parseDeviceId(qrContent)
 
     // ---- HTTP 底层 ----
+
+    private fun getJsonWithRaw(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        token: String?
+    ): Pair<JsonObject, String> {
+        val url = buildUrl(path, query)
+        val conn = openConnection(url, method = "GET", token = token)
+        return readAndValidateJson(conn, authenticated = !token.isNullOrBlank())
+    }
 
     private fun getJson(
         path: String,
         query: Map<String, String> = emptyMap(),
         token: String?
-    ): JsonObject {
-        val url = buildUrl(path, query)
-        val conn = openConnection(url, method = "GET", token = token)
-        return readAndValidateJson(conn, authenticated = token != null)
-    }
+    ): JsonObject = getJsonWithRaw(path, query, token).first
 
     private fun postJson(
         path: String,
@@ -285,7 +337,7 @@ class Ilife798ApiClient {
         conn.outputStream.use { out ->
             out.write(body.toString().toByteArray(Charsets.UTF_8))
         }
-        return readAndValidateJson(conn, authenticated = token != null)
+        return readAndValidateJson(conn, authenticated = !token.isNullOrBlank()).first
     }
 
     private fun buildUrl(path: String, query: Map<String, String>): String {
@@ -311,7 +363,7 @@ class Ilife798ApiClient {
         }
     }
 
-    private fun readAndValidateJson(conn: HttpURLConnection, authenticated: Boolean): JsonObject {
+    private fun readAndValidateJson(conn: HttpURLConnection, authenticated: Boolean): Pair<JsonObject, String> {
         val reqDesc = "${conn.requestMethod} ${conn.url.path}"
         try {
             IlifeServerClock.syncFromDateHeader(conn.getHeaderField("Date"))
@@ -322,24 +374,24 @@ class Ilife798ApiClient {
             AppLogger.i("798", "$reqDesc -> HTTP $httpCode | $preview")
             if (httpCode == 401 && authenticated) {
                 AppLogger.w("798", "$reqDesc auth expired (401)")
-                throw IlifeApiException("慧生活 798 登录已过期，请重新登录", authExpired = true)
+                throw IlifeApiException("慧生活 798 登录已过期，请重新登录", authExpired = true, raw = text)
             }
             if (httpCode !in 200..299) {
-                throw IlifeApiException("服务器返回 HTTP $httpCode")
+                throw IlifeApiException("服务器返回 HTTP $httpCode", raw = text)
             }
-            if (text.isBlank()) throw IlifeApiException("服务器返回空响应")
+            if (text.isBlank()) throw IlifeApiException("服务器返回空响应", raw = text)
             val root = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-                ?: throw IlifeApiException("响应格式异常")
-            val apiCode = root.int("code", 0)
-            if (apiCode != 0) {
+                ?: throw IlifeApiException("响应格式异常", raw = text)
+            val apiCode = root.int("code", -1)
+            if (apiCode < 0) {
                 val msg = root.str("msg").ifBlank { "请求失败 (code=$apiCode)" }
                 AppLogger.e("798", "$reqDesc API error code=$apiCode msg=$msg")
                 if (apiCode == -99 && authenticated) {
-                    throw IlifeApiException("慧生活 798 登录已过期，请重新登录", authExpired = true)
+                    throw IlifeApiException("慧生活 798 登录已过期，请重新登录", authExpired = true, raw = text)
                 }
-                throw IlifeApiException(msg)
+                throw IlifeApiException(msg, raw = text)
             }
-            return root
+            return root to text
         } catch (e: Exception) {
             if (e !is IlifeApiException) {
                 AppLogger.e("798", "$reqDesc network exception", e)

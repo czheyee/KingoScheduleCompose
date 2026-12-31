@@ -48,6 +48,22 @@ data class UserSession(
 )
 
 @Serializable
+data class AcademicSemester(
+    val code: String,
+    val name: String,
+    val current: Boolean = false
+)
+
+data class TimetableFetchResult(
+    val courses: List<CourseItem>,
+    val semesterCode: String,
+    val currentWeek: Int? = null,
+    val totalWeeks: Int? = null,
+    val firstWeek: Int = 1,
+    val startDateIso: String? = null
+)
+
+@Serializable
 data class CourseItem(
     val id: String,
     val name: String,
@@ -111,14 +127,10 @@ data class SemesterConfig(
 
     companion object {
         fun defaultTermCode(today: LocalDate = LocalDate.now()): String {
-            // 青果学年学期编码：秋季第一学期为 YYYY0（如 20260），春季第二学期为 (YYYY-1)1（如 20261）
-            return if (today.monthValue >= 8) {
-                "${today.year}0"
-            } else if (today.monthValue <= 1) {
-                "${today.year - 1}0"
-            } else {
-                "${today.year - 1}1"
-            }
+            // 青果 / 喜鹊儿学期编码：2025-2026-1 / 2025-2026-2
+            val startYear = if (today.monthValue >= 8) today.year else today.year - 1
+            val term = if (today.monthValue >= 8 || today.monthValue == 1) 1 else 2
+            return "$startYear-${startYear + 1}-$term"
         }
 
         fun defaultTermStartMonday(today: LocalDate = LocalDate.now()): LocalDate {
@@ -205,7 +217,8 @@ data class IlifeDevice(
     val online: Boolean = true,
     val running: Boolean = false,
     val address: String = "",
-    val endpointName: String = ""
+    val endpointName: String = "",
+    val bmac: String = ""
 )
 
 @Serializable

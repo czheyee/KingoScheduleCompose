@@ -25,7 +25,7 @@ object IlifeServerClock {
 }
 
 /**
- * 慧生活 798（i.ilife798.com 3.1.11 协议）keyed BLAKE3 请求签名器。
+ * 慧生活 798（i.ilife798.com 3.1.10 协议）keyed BLAKE3 请求签名器。
  */
 object Ilife798Signer {
     private const val OCT_KEY_PREFIX = "Ys3yx=j7"

@@ -341,7 +341,7 @@ fun ProfileScreen(
             title = { Text("学期与当前周次设置", color = tokens.textPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(value = termCode, onValueChange = { termCode = it }, label = { Text("学年学期编码 (如 20260)") }, singleLine = true)
+                    OutlinedTextField(value = termCode, onValueChange = { termCode = it }, label = { Text("学年学期编码 (如 2025-2026-1)") }, singleLine = true)
                     OutlinedTextField(value = startDate, onValueChange = { startDate = it }, label = { Text("第一周周一日期 (YYYY-MM-DD)") }, singleLine = true)
                 }
             },

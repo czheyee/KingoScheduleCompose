@@ -6,7 +6,9 @@ import androidx.lifecycle.viewModelScope
 import com.kingoschedule.app.data.ScheduleRepository
 import com.kingoschedule.app.debug.AppLogger
 import com.kingoschedule.app.device.BleNearbyDevice
+import com.kingoschedule.app.device.IlifeBleClient
 import com.kingoschedule.app.device.IlifeBleManager
+import com.kingoschedule.app.device.IlifeHex
 import com.kingoschedule.app.model.ApiEndpointConfig
 import com.kingoschedule.app.model.CourseItem
 import com.kingoschedule.app.model.ExamItem
@@ -29,11 +31,13 @@ import com.kingoschedule.app.reminder.CourseReminderScheduler
 import com.kingoschedule.app.reminder.FluidCloudNotifier
 import com.kingoschedule.app.ui.components.AppTab
 import com.kingoschedule.app.widget.CourseAppWidgetProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -86,6 +90,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val kingoApi = KingoApiClient(application) { oldSession -> reloginSession(oldSession) }
     private val ilifeApi = Ilife798ApiClient()
     private val bleManager = IlifeBleManager(application)
+    private val bleClient = IlifeBleClient(application, viewModelScope)
 
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
@@ -102,11 +107,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.ilife.isLoggedIn) {
             refreshIlifeData(silent = true)
         }
+        viewModelScope.launch {
+            bleClient.events.collect { event ->
+                when (event) {
+                    is IlifeBleClient.Event.Frame -> {
+                        val ack = event.ack
+                        val did = _uiState.value.dispensing.deviceId
+                        if (ack != null) {
+                            val text = when {
+                                ack.success -> "设备确认：ok"
+                                ack.inUse -> "设备正在使用，请先结算"
+                                else -> "设备应答：code=${ack.code}"
+                            }
+                            _uiState.update { it.copy(statusMessage = text) }
+                        }
+                        val token = _uiState.value.ilife.token
+                        if (token.isNotBlank() && did.isNotBlank()) {
+                            viewModelScope.launch(Dispatchers.IO) {
+                                runCatching {
+                                    ilifeApi.reportFrame(token, did, IlifeHex.bytesToHex(event.frame.raw))
+                                }
+                            }
+                        }
+                    }
+                    is IlifeBleClient.Event.Failed -> {
+                        _uiState.update { it.copy(errorMessage = "蓝牙失败：${event.reason}") }
+                    }
+                    else -> Unit
+                }
+            }
+        }
     }
 
     override fun onCleared() {
         super.onCleared()
         bleManager.stopScan()
+        bleClient.close()
         dispensingJob?.cancel()
         CourseReminderReceiver.onCloudStopWaterRequested = null
     }
@@ -345,26 +381,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            val term = state.semester.termCode
             val config = state.endpointConfig
-            val coursesResult = runCatching { kingoApi.fetchSemesterCourses(session, term, config) }
+            val timetableSemesters = runCatching { kingoApi.fetchTimetableSemesters(session, config) }
+                .getOrDefault(emptyList())
+            val selectedSemester = timetableSemesters.firstOrNull { it.code == state.semester.termCode }
+                ?: timetableSemesters.firstOrNull { it.current }
+                ?: timetableSemesters.firstOrNull()
+            val term = selectedSemester?.code ?: state.semester.termCode
+            val timetableResult = runCatching { kingoApi.fetchTimetable(session, term, config) }
             val gradesResult = runCatching { kingoApi.fetchGrades(session, term, state.effectiveGradesOnly, config) }
             val examsResult = runCatching { kingoApi.fetchExams(session, term, config) }
 
-            val newCourses = coursesResult.getOrElse { state.courses }
+            val timetable = timetableResult.getOrNull()
+            val newCourses = timetable?.courses ?: state.courses
             val newGrades = gradesResult.getOrElse { state.grades }
             val newExams = examsResult.getOrElse { state.exams }
+            val updatedSemester = state.semester.copy(
+                termCode = term,
+                termStartDateIso = timetable?.startDateIso?.takeIf { it.isNotBlank() }
+                    ?: state.semester.termStartDateIso,
+                totalWeeks = timetable?.totalWeeks?.coerceIn(1, 30) ?: state.semester.totalWeeks
+            )
 
+            repo.saveSemesterConfig(updatedSemester)
             repo.saveCourses(newCourses)
             repo.saveGrades(newGrades)
             repo.saveExams(newExams)
 
-            val err = coursesResult.exceptionOrNull()?.message
+            val err = timetableResult.exceptionOrNull()?.message
                 ?: gradesResult.exceptionOrNull()?.message
                 ?: examsResult.exceptionOrNull()?.message
+            val currentWeek = timetable?.currentWeek?.coerceIn(1, updatedSemester.totalWeeks)
+                ?: updatedSemester.computeCurrentWeek()
 
             _uiState.update {
                 it.copy(
+                    semester = updatedSemester,
+                    selectedWeek = currentWeek,
                     courses = newCourses,
                     grades = newGrades,
                     exams = newExams,
@@ -564,9 +617,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (!silent) _uiState.update { it.copy(ilifeLoading = true, errorMessage = null) }
             try {
-                val profile = runCatching { ilifeApi.fetchUserProfile(current.token) }.getOrNull()
+                val wallet = runCatching { ilifeApi.fetchWalletSnapshot(current.token) }.getOrNull()
                 val devices = ilifeApi.fetchDevices(current.token)
-                val balance = runCatching { ilifeApi.fetchBalanceYuan(current.token) }.getOrDefault(current.balanceYuan)
+                val balance = wallet?.balanceYuan ?: current.balanceYuan
                 val orders = runCatching { ilifeApi.fetchOrders(current.token) }.getOrDefault(current.recentOrders)
 
                 val prevDefaultId = current.devices.firstOrNull { it.isDefault }?.id
@@ -577,8 +630,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val nowStr = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
                 val updated = current.copy(
-                    userName = profile?.name?.ifBlank { current.userName } ?: current.userName,
-                    accountPhone = profile?.phone?.ifBlank { current.accountPhone } ?: current.accountPhone,
+                    userName = wallet?.userName?.ifBlank { current.userName } ?: current.userName,
+                    accountPhone = wallet?.phone?.ifBlank { current.accountPhone } ?: current.accountPhone,
                     balanceYuan = balance,
                     bluetoothReady = bleManager.isBluetoothEnabled(),
                     devices = normalizedDevices,
@@ -609,7 +662,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun logoutIlife(message: String = "已退出慧生活 798 账号") {
         dispensingJob?.cancel()
+        bleClient.close()
         FluidCloudNotifier.cancelWaterDispensingCapsule(getApplication())
+        val token = _uiState.value.ilife.token
+        if (token.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { ilifeApi.logout(token) } }
+        }
         val cleared = IlifeState(bluetoothReady = bleManager.isBluetoothEnabled())
         repo.saveIlifeState(cleared)
         _uiState.update {
@@ -653,9 +711,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (ilife.isLoggedIn) {
             viewModelScope.launch {
                 _uiState.update { it.copy(ilifeLoading = true, errorMessage = null) }
-                runCatching { ilifeApi.bindDevice(ilife.token, cleanId) }
-                    .onSuccess {
-                        _uiState.update { it.copy(ilifeLoading = false, statusMessage = "已向 798 账号绑定设备 #$cleanId") }
+                runCatching { ilifeApi.fetchDevice(ilife.token, cleanId) }
+                    .onSuccess { fetched ->
+                        if (fetched == null) {
+                            _uiState.update { it.copy(ilifeLoading = false, errorMessage = "未查询到设备 #$cleanId") }
+                            return@onSuccess
+                        }
+                        val cur = _uiState.value.ilife
+                        val hadSame = cur.devices.any { it.id == fetched.id }
+                        val merged = if (hadSame) {
+                            cur.devices.map { existing ->
+                                if (existing.id == fetched.id) {
+                                    fetched.copy(
+                                        name = fetched.name.ifBlank { existing.name },
+                                        isDefault = existing.isDefault
+                                    )
+                                } else existing
+                            }
+                        } else {
+                            cur.devices + fetched.copy(isDefault = cur.devices.isEmpty())
+                        }
+                        val updated = cur.copy(devices = merged)
+                        repo.saveIlifeState(updated)
+                        _uiState.update {
+                            it.copy(
+                                ilife = updated,
+                                ilifeLoading = false,
+                                statusMessage = "已绑定设备 ${fetched.name.ifBlank { "#${fetched.id}" }}"
+                            )
+                        }
                         refreshIlifeData(silent = true)
                     }
                     .onFailure { e ->
@@ -713,13 +797,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (ilife.isLoggedIn) {
             viewModelScope.launch {
                 _uiState.update { it.copy(ilifeLoading = true, errorMessage = null) }
-                runCatching { ilifeApi.startDevice(ilife.token, device.id) }
-                    .onSuccess {
-                        beginDispensingTracking(device, isLiveRemote = true)
+                try {
+                    val detail = runCatching { ilifeApi.fetchDevice(ilife.token, device.id) }.getOrNull()
+                    val target = if (detail != null) {
+                        device.copy(
+                            name = detail.name.ifBlank { device.name },
+                            bmac = detail.bmac,
+                            online = detail.online,
+                            running = detail.running,
+                            address = detail.address.ifBlank { device.address },
+                            endpointName = detail.endpointName.ifBlank { device.endpointName }
+                        )
+                    } else device
+                    val hex = ilifeApi.startDevice(ilife.token, target.id)
+                    if (!hex.isNullOrBlank()) {
+                        _uiState.update { it.copy(statusMessage = "正在连接蓝牙饮水机 ${target.name}…") }
+                        val connected = bleClient.connect(target.id, target.bmac.takeIf { it.isNotBlank() })
+                        if (!connected) {
+                            runCatching { ilifeApi.stopDevice(ilife.token, target.id) }
+                            throw IllegalStateException("蓝牙连接失败，指令未下发，请确认饮水机在附近并开启蓝牙")
+                        }
+                        bleClient.writePayload(hex)
                     }
-                    .onFailure { e ->
-                        _uiState.update { it.copy(ilifeLoading = false, errorMessage = e.message ?: "启动饮水机失败") }
-                    }
+                    beginDispensingTracking(target, isLiveRemote = true)
+                } catch (e: Exception) {
+                    bleClient.close()
+                    _uiState.update { it.copy(ilifeLoading = false, errorMessage = e.message ?: "启动饮水机失败") }
+                }
             }
         } else {
             if (ilife.balanceYuan <= 0.1) {
@@ -786,6 +890,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!d.active) return
         dispensingJob?.cancel()
         dispensingJob = null
+        bleClient.close()
 
         if (d.isLiveRemote && _uiState.value.ilife.isLoggedIn) {
             val token = _uiState.value.ilife.token
@@ -800,6 +905,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun finishDispensingCleanup(remoteAlreadyStopped: Boolean) {
         val d = _uiState.value.dispensing
+        bleClient.close()
         FluidCloudNotifier.cancelWaterDispensingCapsule(getApplication())
         if (remoteAlreadyStopped) {
             _uiState.update {

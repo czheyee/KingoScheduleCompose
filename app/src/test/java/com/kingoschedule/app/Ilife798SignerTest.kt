@@ -19,9 +19,13 @@ class Ilife798SignerTest {
     }
 
     @Test
-    fun qrExtractorParsesDidParameter() {
+    fun qrExtractorDelegatesToOfficialRules() {
         val api = Ilife798ApiClient()
-        assertEquals("79804218", api.extractDeviceIdFromQr("https://i.ilife798.com/h5/?did=79804218&type=1"))
+        assertEquals("D12345", api.extractDeviceIdFromQr("https://i.ilife798.com/q/3/b?id=D12345"))
+        assertEquals(
+            "https://i.ilife798.com/h5/?did=79804218&type=1",
+            api.extractDeviceIdFromQr("https://i.ilife798.com/h5/?did=79804218&type=1")
+        )
         assertEquals("DEV998877", api.extractDeviceIdFromQr("DEV998877"))
     }
 }
