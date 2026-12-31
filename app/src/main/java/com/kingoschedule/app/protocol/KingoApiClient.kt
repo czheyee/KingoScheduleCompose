@@ -1,5 +1,6 @@
 package com.kingoschedule.app.protocol
 
+import android.content.Context
 import com.kingoschedule.app.model.ApiEndpointConfig
 import com.kingoschedule.app.model.CourseItem
 import com.kingoschedule.app.model.ExamItem
@@ -27,9 +28,13 @@ class KingoApiException(message: String, cause: Throwable? = null) : Exception(m
 
 /**
  * 纯 Kotlin 原生 HttpURLConnection + kotlinx.serialization 实现的青果教务（喜鹊儿）客户端。
- * 模拟官方客户端 okhttp/3.12.0 User-Agent，同时兼容 JSON 与 jwApi.jsp HTML 表格响应解析。
+ * 请求构造、六段网关签名、AES 响应解密统一委托 XiqueerProtocol / KingoCodec，
+ * 与喜鹊儿 2.6.455 官方协议保持一致；同时兼容 JSON 与 jwApi.jsp HTML 表格响应解析。
  */
-class KingoApiClient {
+class KingoApiClient(
+    private val context: Context,
+    private val relogin: suspend (UserSession) -> UserSession? = { null }
+) {
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -37,10 +42,25 @@ class KingoApiClient {
     }
 
     suspend fun fetchSchools(config: ApiEndpointConfig): List<SchoolItem> = withContext(Dispatchers.IO) {
-        val rawParams = KingoCodec.buildSchoolListParams(config.appVer)
-        val form = KingoCodec.buildSignedForm(rawParams, config, token = "")
+        val plain = XiqueerProtocol.buildPlain(
+            params = linkedMapOf(
+                "appver" to XiqueerConstants.APP_VERSION,
+                "action" to "getAgent",
+                "xxmc" to ""
+            ),
+            session = null,
+            context = context,
+            authenticated = false
+        )
+        val form = XiqueerProtocol.buildForm(
+            plain = plain,
+            appleKey = XiqueerConstants.APPLE_KEY_DEFAULT,
+            token = "00000",
+            session = null
+        )
         val body = postForm(config.wapControllerUrl, form)
-        parseSchoolsJson(body)
+        val decoded = XiqueerProtocol.decodeResponse(body, null)
+        parseSchoolsJson(decoded)
     }
 
     suspend fun login(
@@ -50,19 +70,28 @@ class KingoApiClient {
         password: String,
         config: ApiEndpointConfig,
         deviceModel: String = android.os.Build.MODEL ?: "Android",
-        osVersion: String = android.os.Build.VERSION.RELEASE ?: "15"
+        osVersion: String = android.os.Build.VERSION.RELEASE ?: "15",
+        loginMode: String = "0"
     ): UserSession = withContext(Dispatchers.IO) {
+        val appleKey = XiqueerConstants.APPLE_KEY_DEFAULT
         val rawParams = KingoCodec.buildLoginParams(
             xxdm = xxdm,
             loginId = loginId,
             password = password,
-            appVer = config.appVer,
+            appVer = XiqueerConstants.APP_VERSION,
             deviceModel = deviceModel,
-            osVersion = osVersion
+            osVersion = osVersion,
+            loginMode = loginMode
         )
-        val form = KingoCodec.buildSignedForm(rawParams, config, token = "")
+        val form = KingoCodec.buildSignedForm(
+            rawParams = rawParams,
+            config = config,
+            token = "00000",
+            session = null
+        )
         val body = postForm(config.wapControllerUrl, form)
-        val root = parseJsonObjectOrThrow(body, "登录接口返回格式异常")
+        val decoded = XiqueerProtocol.decodeResponse(body, "getLoginInfoNew")
+        val root = parseJsonObjectOrThrow(decoded, "登录接口返回格式异常")
 
         val flag = root.str("flag")
         val msg = root.str("msg").ifBlank { "登录失败，请检查学校代码、学号密码或协议版本配置" }
@@ -70,12 +99,12 @@ class KingoApiClient {
             throw KingoApiException(msg)
         }
 
-        val userId = root.str("userid").ifBlank { "${xxdm}_$loginId" }
-        val uuid = root.str("uuid")
+        val resolvedLoginId = loginId.trim()
+        val userId = root.str("userid").ifBlank { resolvedLoginId }
+        val uuid = root.str("uuid").ifBlank { XiqueerProtocol.deviceUuid(context) }
         val token = root.str("token")
-        if (token.isBlank() || uuid.isBlank()) {
-            throw KingoApiException("登录响应缺少会话凭证（token/uuid）：$msg")
-        }
+        val jwt = root.str("jwt")
+        val serviceUrl = root.str("serviceurl", "serviceUrl").ifBlank { config.baseUrl }
 
         UserSession(
             userId = userId,
@@ -83,10 +112,15 @@ class KingoApiClient {
             token = token,
             xxdm = root.str("xxdm").ifBlank { xxdm },
             xxmc = root.str("xxmc").ifBlank { schoolNameHint.ifBlank { "学校($xxdm)" } },
-            xm = root.str("xm").ifBlank { loginId },
-            studentId = root.str("xqdlzh").ifBlank { loginId },
-            userType = root.str("usertype").ifBlank { "STU" },
-            isDemo = false
+            xm = root.str("xm"),
+            studentId = root.str("xqdlzh").ifBlank { resolvedLoginId },
+            userType = root.str("usertype"),
+            isDemo = false,
+            loginId = resolvedLoginId,
+            jwt = jwt,
+            serviceUrl = serviceUrl,
+            loginMode = loginMode,
+            appleKey = appleKey
         )
     }
 
@@ -100,7 +134,7 @@ class KingoApiClient {
         weeksToSync: IntRange = 1..18
     ): List<CourseItem> = withContext(Dispatchers.IO) {
         // 先拉取第 1 周（很多学校的 kbdetail_bz 在单次响应中已返回每门课的完整周次串 zc，如 "1-16"）
-        val firstBody = requestWeekRaw(session, xnxq, weeksToSync.first, config)
+        val firstBody = requestWeekRaw(session, xnxq, weeksToSync.first)
         val firstWeekParsed = parseCoursesPayload(firstBody, defaultWeek = weeksToSync.first)
 
         // 如果返回中已经携带跨周信息（存在周数 > 1 的课程），无需重复请求 18 次；否则按周聚合
@@ -110,7 +144,7 @@ class KingoApiClient {
 
         if (!carriesMultiWeekMetadata) {
             for (week in (weeksToSync.first + 1)..weeksToSync.last) {
-                val raw = runCatching { requestWeekRaw(session, xnxq, week, config) }.getOrNull() ?: continue
+                val raw = runCatching { requestWeekRaw(session, xnxq, week) }.getOrNull() ?: continue
                 allRaw.addAll(parseCoursesPayload(raw, defaultWeek = week))
             }
         }
@@ -124,9 +158,15 @@ class KingoApiClient {
         effectiveOnly: Boolean,
         config: ApiEndpointConfig
     ): List<GradeItem> = withContext(Dispatchers.IO) {
-        val rawParams = KingoCodec.buildGradeParams(effectiveOnly, xnxq, session)
-        val form = KingoCodec.buildSignedForm(rawParams, config, token = session.token)
-        val body = postForm(config.wapControllerUrl, form)
+        val params = linkedMapOf(
+            "action" to "getStucj",
+            "step" to "detail",
+            "xnxq" to xnxq,
+            "flag" to if (effectiveOnly) "1" else "0",
+            "userId" to session.userId,
+            "usertype" to session.userType
+        )
+        val body = authenticatedRequest(params, session, method = "POST")
         parseGradesPayload(body, fallbackTerm = xnxq, isEffective = effectiveOnly)
     }
 
@@ -135,11 +175,15 @@ class KingoApiClient {
         xnxq: String,
         config: ApiEndpointConfig
     ): List<ExamItem> = withContext(Dispatchers.IO) {
-        // 优先尝试 wapController.jsp 的 getKsap，若为空则回退到 jwApi.jsp 内嵌考试安排模块
+        // 优先 POST getKaoshidjs/lb，若为空则回退到 jwApi.jsp 内嵌考试安排模块
         val wapItems = runCatching {
-            val rawParams = KingoCodec.buildExamParams(xnxq, session)
-            val form = KingoCodec.buildSignedForm(rawParams, config, token = session.token)
-            val body = postForm(config.wapControllerUrl, form)
+            val params = linkedMapOf(
+                "action" to "getKaoshidjs",
+                "step" to "lb",
+                "userId" to session.userId,
+                "userType" to session.userType
+            )
+            val body = authenticatedRequest(params, session, method = "POST")
             parseExamsPayload(body, fallbackTerm = xnxq)
         }.getOrDefault(emptyList())
 
@@ -155,38 +199,129 @@ class KingoApiClient {
         parseExamsPayload(htmlOrJson, fallbackTerm = xnxq)
     }
 
-    private fun requestWeekRaw(
+    private suspend fun requestWeekRaw(
         session: UserSession,
         xnxq: String,
-        week: Int,
-        config: ApiEndpointConfig
+        week: Int
     ): String {
-        val rawParams = KingoCodec.buildCourseParams(week = week, xnxq = xnxq, session = session)
-        val form = KingoCodec.buildSignedForm(rawParams, config, token = session.token)
-        return postForm(config.wapControllerUrl, form)
+        val params = linkedMapOf(
+            "action" to "getKb",
+            "step" to "kbdetail_bz",
+            "xnxq" to xnxq,
+            "week" to week.toString(),
+            "bjdm" to "",
+            "jsdm" to "",
+            "userId" to session.userId,
+            "usertype" to session.userType,
+            "xxdm" to session.xxdm
+        )
+        return authenticatedRequest(params, session, method = "GET")
+    }
+
+    // ---- 已登录业务请求：统一走 buildPlain / buildForm / decodeResponse 与重登重试 ----
+
+    private suspend fun authenticatedRequest(
+        params: LinkedHashMap<String, String>,
+        session: UserSession,
+        method: String = "POST"
+    ): String {
+        var current = session
+        var handled = 0
+        while (true) {
+            val plain = XiqueerProtocol.buildPlain(
+                params = params,
+                session = current,
+                context = context,
+                authenticated = true
+            )
+            val form = XiqueerProtocol.buildForm(
+                plain = plain,
+                appleKey = current.appleKey.ifBlank { XiqueerConstants.APPLE_KEY_DEFAULT },
+                token = current.token.ifBlank { "00000" },
+                session = current
+            )
+            val url = endpoint(current.serviceUrl)
+            val body = if (method == "GET") {
+                getForm(url, form, current.jwt)
+            } else {
+                postForm(url, form, current.jwt)
+            }
+            val text = XiqueerProtocol.decodeResponse(body, params["action"])
+
+            val newMd5 = XiqueerProtocol.cacheMd5Of(text)
+            if (newMd5 != null) {
+                XiqueerProtocol.saveCacheMd5(context, newMd5)
+                if (handled >= MAX_RELOGIN_RETRY) {
+                    throw KingoApiException("服务器缓存握手失败，请重新登录：${text.take(160)}")
+                }
+                handled++
+                current = relogin(current) ?: throw KingoApiException("登录状态已失效，请重新登录")
+                continue
+            }
+            when (XiqueerProtocol.errcodeOf(text)) {
+                "-1", "-30" -> {
+                    if (handled >= MAX_RELOGIN_RETRY) {
+                        throw KingoApiException("登录状态已失效，请重新登录：${text.take(160)}")
+                    }
+                    handled++
+                    current = relogin(current) ?: throw KingoApiException("登录状态已失效，请重新登录")
+                    continue
+                }
+            }
+            return text
+        }
+    }
+
+    private fun endpoint(serviceUrl: String): String {
+        val base = serviceUrl.ifBlank { XiqueerProtocol.DEFAULT_SERVICE }.trim().trimEnd('/')
+        return "$base/wap/wapController.jsp"
     }
 
     // ---- HTTP 底层执行 ----
 
-    private fun postForm(url: String, form: Map<String, String>): String {
-        val encodedBody = form.entries.joinToString("&") { (k, v) ->
+    private fun encodeForm(form: Map<String, String>): String =
+        form.entries.joinToString("&") { (k, v) ->
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
-        }.toByteArray(StandardCharsets.UTF_8)
+        }
+
+    private fun postForm(url: String, form: Map<String, String>, jwt: String? = null): String {
+        val encodedBody = encodeForm(form).toByteArray(StandardCharsets.UTF_8)
 
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
-            readTimeout = 15_000
+            readTimeout = 25_000
             doInput = true
             doOutput = true
             useCaches = false
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
             setRequestProperty("Accept", "application/json, text/html, */*")
+            if (!jwt.isNullOrBlank()) setRequestProperty("Authorization_kingo", jwt)
         }
 
         return try {
             conn.outputStream.use { it.write(encodedBody) }
+            readResponseBody(conn)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun getForm(url: String, form: Map<String, String>, jwt: String? = null): String {
+        val encodedQuery = encodeForm(form)
+        val fullUrl = if ('?' in url) "$url&$encodedQuery" else "$url?$encodedQuery"
+        val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            doInput = true
+            useCaches = false
+            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("Accept", "application/json, text/html, */*")
+            if (!jwt.isNullOrBlank()) setRequestProperty("Authorization_kingo", jwt)
+        }
+        return try {
             readResponseBody(conn)
         } finally {
             conn.disconnect()
@@ -237,7 +372,8 @@ class KingoApiClient {
             is JsonArray -> element
             is JsonObject -> {
                 val msg = element.str("msg")
-                val arr = element["data"] as? JsonArray
+                val arr = element["resultSet"] as? JsonArray
+                    ?: element["data"] as? JsonArray
                     ?: element["list"] as? JsonArray
                     ?: element["schools"] as? JsonArray
                 if (arr == null) {
@@ -257,7 +393,7 @@ class KingoApiClient {
                 xxdm = code,
                 xxmc = name,
                 pinyin = obj.str("pinyin", "py"),
-                serviceUrl = obj.str("serviceUrl", "url")
+                serviceUrl = obj.str("serviceUrl", "serviceurl", "url")
             )
         }
     }
@@ -574,5 +710,6 @@ class KingoApiClient {
 
     companion object {
         private const val USER_AGENT = "okhttp/3.12.0"
+        private const val MAX_RELOGIN_RETRY = 2
     }
 }

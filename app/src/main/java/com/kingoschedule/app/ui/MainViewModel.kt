@@ -83,7 +83,7 @@ data class AppUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repo = ScheduleRepository(application)
-    private val kingoApi = KingoApiClient()
+    private val kingoApi = KingoApiClient(application) { oldSession -> reloginSession(oldSession) }
     private val ilifeApi = Ilife798ApiClient()
     private val bleManager = IlifeBleManager(application)
 
@@ -160,7 +160,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             xm = "林职同学",
             studentId = "网页教务已导入",
             userType = "STU",
-            isDemo = false
+            isDemo = true
         )
         repo.saveSession(created)
         return created
@@ -247,7 +247,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { kingoApi.fetchSchools(config) }
                 .onSuccess { fetched ->
                     if (fetched.isNotEmpty()) {
-                        val merged = (defaultSchoolPresets() + fetched).distinctBy { it.xxdm }
+                        val merged = (fetched + defaultSchoolPresets()).distinctBy { it.xxdm }
                         repo.saveCachedSchools(merged)
                         _uiState.update {
                             it.copy(schools = merged, isLoading = false, statusMessage = "已加载 ${merged.size} 所学校")
@@ -271,8 +271,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching {
-                kingoApi.login(xxdm, schoolName, studentId, password, config)
+                kingoApi.login(
+                    xxdm = xxdm,
+                    schoolNameHint = schoolName,
+                    loginId = studentId,
+                    password = password,
+                    config = config
+                )
             }.onSuccess { session ->
+                repo.savePassword(password)
                 repo.saveSession(session)
                 _uiState.update {
                     it.copy(session = session, isLoading = false, statusMessage = "登录成功，正在同步课表…")
@@ -287,6 +294,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    private suspend fun reloginSession(oldSession: UserSession): UserSession? {
+        val password = repo.loadPassword() ?: return null
+        val config = _uiState.value.endpointConfig
+        val loginId = oldSession.loginId.ifBlank { oldSession.studentId }
+        return runCatching {
+            kingoApi.login(
+                xxdm = oldSession.xxdm,
+                schoolNameHint = oldSession.xxmc,
+                loginId = loginId,
+                password = password,
+                config = config,
+                loginMode = oldSession.loginMode.ifBlank { "0" }
+            )
+        }.onSuccess { newSession ->
+            repo.saveSession(newSession)
+            _uiState.update { it.copy(session = newSession) }
+        }.getOrNull()
     }
 
     fun activateDemoMode() {

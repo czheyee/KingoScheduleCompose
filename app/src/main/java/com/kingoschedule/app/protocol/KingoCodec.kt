@@ -72,16 +72,12 @@ object KingoCodec {
     fun buildSignedForm(
         rawParams: String,
         config: ApiEndpointConfig,
-        token: String = ""
-    ): Map<String, String> {
+        token: String = "",
+        session: UserSession? = null
+    ): LinkedHashMap<String, String> {
         val normalized = rawParams.removePrefix("&")
         val effectiveToken = token.trim().ifEmpty { "00000" }
-        return linkedMapOf(
-            "param" to encodeParam(normalized, config.encodeKey),
-            "param2" to encodeParam2(normalized),
-            "token" to effectiveToken,
-            "appinfo" to config.appVer
-        )
+        return XiqueerProtocol.buildForm(normalized, XiqueerConstants.APPLE_KEY_DEFAULT, effectiveToken, session)
     }
 
     /**
@@ -96,7 +92,7 @@ object KingoCodec {
     ): String {
         val inner = "user=${session.userId}&usertype=${session.userType}&uuid=${session.uuid}"
         val pass1 = "param=${encodeParam(inner, session.xxdm)}&param2=${encodeParam2(inner)}&xxdm=${session.xxdm}"
-        val pass2 = "param=${encodeParam(pass1, config.encodeKey)}&param2=${encodeParam2(pass1)}"
+        val pass2 = "param=${encodeParam(pass1, session.appleKey.ifBlank { XiqueerConstants.APPLE_KEY_DEFAULT })}&param2=${encodeParam2(pass1)}"
 
         fun enc(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8.name())
 
@@ -108,7 +104,7 @@ object KingoCodec {
             append(enc("head[sign]")).append("=&")
             append("sign=").append(enc(pass2))
             append(enc("&token=")).append(session.token)
-            append(enc("&appinfo=")).append(config.appVer).append('&')
+            append(enc("&appinfo=")).append(XiqueerProtocol.appInfo()).append('&')
             append("action=jw_apply&")
             append("type=").append(type).append('&')
             append("step=").append(step)
@@ -126,20 +122,24 @@ object KingoCodec {
         password: String,
         appVer: String,
         deviceModel: String = "OPPO Find X8",
-        osVersion: String = "15"
+        osVersion: String = "15",
+        loginMode: String = "0"
     ): String = buildString {
         append("xxdm=").append(xxdm.trim()).append('&')
-        append("sjxh=").append(deviceModel.ifBlank { "MI 8" }).append('&')
-        append("loginId=").append(loginId.trim()).append('&')
-        append("sswl=55555&")
-        append("os=android&")
-        append("xtbb=").append(osVersion.ifBlank { "10" }).append('&')
-        append("appver=").append(appVer).append('&')
-        append("action=getLoginInfoNew&")
         append("isky=1&")
         append("sjbz=&")
-        append("pwd=").append(password).append('&')
-        append("loginmode=0")
+        append("sswl=&")
+        append("sjxh=").append(deviceModel.ifBlank { "MI 8" }).append('&')
+        append("os=Android&")
+        append("xtbb=").append(osVersion.ifBlank { "10" }).append('&')
+        append("appver=").append(XiqueerConstants.APP_VERSION).append('&')
+        append("checktoken=true&")
+        append("action=getLoginInfoNew&")
+        append("zddl=1&")
+        append("pwd=").append(XiqueerProtocol.appEscape(password)).append('&')
+        append("pwdsfzm=1&")
+        append("loginmode=").append(loginMode).append('&')
+        append("loginId=").append(loginId.trim())
     }
 
     fun buildCourseParams(

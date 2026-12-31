@@ -1,5 +1,6 @@
 package com.kingoschedule.app.model
 
+import com.kingoschedule.app.protocol.XiqueerConstants
 import kotlinx.serialization.Serializable
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -9,8 +10,8 @@ import java.time.temporal.TemporalAdjusters
 @Serializable
 data class ApiEndpointConfig(
     val baseUrl: String = "https://api.xiqueer.com/manager",
-    val appVer: String = "android2.5.101",
-    val encodeKey: String = "op5nb9",
+    val appVer: String = "2.6.455",
+    val encodeKey: String = "yt6n78",
     val portalUrl: String = "https://www.hnfvc.edu.cn"
 ) {
     val wapControllerUrl: String
@@ -38,7 +39,12 @@ data class UserSession(
     val xm: String,
     val studentId: String,
     val userType: String = "STU",
-    val isDemo: Boolean = false
+    val isDemo: Boolean = false,
+    val loginId: String = "",
+    val jwt: String = "",
+    val serviceUrl: String = "",
+    val loginMode: String = "0",
+    val appleKey: String = XiqueerConstants.APPLE_KEY_DEFAULT
 )
 
 @Serializable

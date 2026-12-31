@@ -13,6 +13,8 @@ import com.kingoschedule.app.model.SchoolItem
 import com.kingoschedule.app.model.SemesterConfig
 import com.kingoschedule.app.model.UserSession
 import com.kingoschedule.app.model.WaterMode
+import com.kingoschedule.app.protocol.XiqueerConstants
+import com.kingoschedule.app.security.AesApp
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.DayOfWeek
@@ -31,8 +33,15 @@ class ScheduleRepository(context: Context) {
         encodeDefaults = true
     }
 
-    fun loadEndpointConfig(): ApiEndpointConfig =
-        readJson(KEY_ENDPOINT_CONFIG) ?: ApiEndpointConfig()
+    fun loadEndpointConfig(): ApiEndpointConfig {
+        val loaded = readJson(KEY_ENDPOINT_CONFIG) ?: ApiEndpointConfig()
+        return if (loaded.appVer == "android2.5.101" || loaded.encodeKey == "op5nb9") {
+            loaded.copy(
+                appVer = XiqueerConstants.APP_VERSION,
+                encodeKey = XiqueerConstants.APPLE_KEY_DEFAULT
+            )
+        } else loaded
+    }
 
     fun saveEndpointConfig(config: ApiEndpointConfig) =
         writeJson(KEY_ENDPOINT_CONFIG, config)
@@ -46,6 +55,23 @@ class ScheduleRepository(context: Context) {
         } else {
             writeJson(KEY_SESSION, session)
         }
+    }
+
+    fun savePassword(password: String) {
+        if (password.isBlank()) {
+            prefs.edit().remove(KEY_PASSWORD).apply()
+        } else {
+            prefs.edit().putString(KEY_PASSWORD, AesApp.encrypt(password)).apply()
+        }
+    }
+
+    fun loadPassword(): String? {
+        val encrypted = prefs.getString(KEY_PASSWORD, null)?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching { AesApp.decryptRaw(encrypted) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    fun clearPassword() {
+        prefs.edit().remove(KEY_PASSWORD).apply()
     }
 
     fun loadCachedSchools(): List<SchoolItem> =
@@ -97,6 +123,7 @@ class ScheduleRepository(context: Context) {
             .remove(KEY_GRADES)
             .remove(KEY_EXAMS)
             .remove(KEY_ILIFE)
+            .remove(KEY_PASSWORD)
             .apply()
     }
 
@@ -297,5 +324,6 @@ class ScheduleRepository(context: Context) {
         private const val KEY_EXAMS = "exams"
         private const val KEY_REMINDER = "reminder_config"
         private const val KEY_ILIFE = "ilife_798_state"
+        private const val KEY_PASSWORD = "pwd_enc"
     }
 }
